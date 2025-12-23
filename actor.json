@@ -1,0 +1,12 @@
+{
+    "actorSpecification": 1,
+    "name": "aviation-intel",
+    "title": "Aviation Operations Intelligence",
+    "description": "Enterprise-grade aviation weather briefing and flight operations intelligence. Real-time METAR/TAF analysis, SIGMET/AIRMET monitoring, PIREP reports, risk scoring, and AI-powered flight briefings.",
+    "version": "1.0",
+    "buildTag": "latest",
+    "input": "./input_schema.json",
+    "storages": {"dataset": "./dataset_schema.json"},
+    "meta": {"templateId": "python-crewai", "generatedBy": "claude-opus-4-5"},
+    "dockerfile": "../Dockerfile"
+}

@@ -1,0 +1,12 @@
+{
+    "actorSpecification": 1,
+    "title": "Aviation Briefing Data",
+    "views": {
+        "briefing": {
+            "title": "Flight Briefing",
+            "transformation": {
+                "fields": ["airports", "risk_assessment", "briefing_text", "ai_analysis"]
+            }
+        }
+    }
+}

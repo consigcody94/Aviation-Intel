@@ -1,0 +1,69 @@
+{
+    "title": "Aviation Operations Intelligence Input",
+    "description": "Configure airports and data modules for aviation weather briefing",
+    "type": "object",
+    "schemaVersion": 1,
+    "properties": {
+        "airports": {
+            "title": "Airport Codes (ICAO)",
+            "description": "List of ICAO airport codes (e.g., KJFK, KLAX, KORD). Can be comma-separated string or array.",
+            "type": "array",
+            "items": {"type": "string"},
+            "default": ["KJFK"],
+            "editor": "stringList",
+            "prefill": ["KJFK", "KLAX"]
+        },
+        "modules": {
+            "title": "Data Modules",
+            "description": "Select which aviation data to fetch",
+            "type": "array",
+            "items": {
+                "type": "string",
+                "enum": ["metar", "taf", "pireps", "sigmets", "airmets", "alerts", "airport_info", "forecast", "flights", "radar"]
+            },
+            "default": ["metar", "taf", "pireps", "sigmets", "airmets", "alerts", "forecast"],
+            "editor": "select"
+        },
+        "include_traffic": {
+            "title": "Include Traffic Data",
+            "description": "Fetch recent arrivals/departures from OpenSky Network",
+            "type": "boolean",
+            "default": false
+        },
+        "include_ai_analysis": {
+            "title": "Include AI Analysis",
+            "description": "Use AI to generate plain-language briefing and recommendations (requires API key)",
+            "type": "boolean",
+            "default": true
+        },
+        "model_name": {
+            "title": "AI Model",
+            "description": "LLM model for analysis",
+            "type": "string",
+            "default": "gemini/gemini-2.0-flash",
+            "enum": ["gemini/gemini-2.0-flash", "gpt-4o-mini", "gpt-4o", "claude-3-5-sonnet-20241022"],
+            "editor": "select"
+        },
+        "query": {
+            "title": "Custom Query",
+            "description": "Optional: Specific question about the weather/conditions",
+            "type": "string",
+            "editor": "textfield"
+        },
+        "route_bbox": {
+            "title": "Route Bounding Box",
+            "description": "Optional: [min_lat, max_lat, min_lon, max_lon] for en-route weather",
+            "type": "array",
+            "items": {"type": "number"},
+            "editor": "json"
+        },
+        "api_key": {
+            "title": "AI API Key",
+            "description": "API key for the selected AI model (Google AI Studio key for Gemini, OpenAI key for GPT, Anthropic key for Claude)",
+            "type": "string",
+            "editor": "textfield",
+            "isSecret": true
+        }
+    },
+    "required": ["airports"]
+}
