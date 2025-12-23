@@ -21,110 +21,265 @@ Data Sources (ALL FREE, NO API KEY):
 - RainViewer (radar)
 """
 
+from __future__ import annotations
+
 import asyncio
+import logging
 import os
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Any
+
 from apify import Actor
 
-from .api_clients import fetch_aviation_data, calculate_risk_score
+from .api_clients import (
+    FlightCategory,
+    RiskLevel,
+    CloudCover,
+    fetch_aviation_data,
+    calculate_risk_score,
+)
+
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "decode_metar",
+    "decode_taf",
+    "generate_briefing",
+    "analyze_with_ai",
+    "main",
+]
 
 
-# METAR decoder for plain English
-def decode_metar(metar: dict) -> str:
-    """Decode METAR to plain English summary."""
-    parts = []
+# =============================================================================
+# Constants
+# =============================================================================
 
+# Display limits
+MAX_TAF_PERIODS: int = 8
+MAX_PIREPS_DISPLAY: int = 10
+MAX_ALERTS_DISPLAY: int = 5
+MAX_FORECAST_DAYS: int = 6
+MAX_SIGMET_RAW_LENGTH: int = 200
+
+# Weather thresholds
+FOG_MIST_SPREAD_THRESHOLD: int = 3  # Temperature-dewpoint spread in Celsius
+STRONG_GUST_THRESHOLD: int = 25  # Knots
+
+# Visibility descriptions
+VISIBILITY_EXCELLENT: float = 10.0
+VISIBILITY_GOOD: float = 5.0
+VISIBILITY_MARGINAL: float = 3.0
+
+# Default values
+DEFAULT_AIRPORTS: list[str] = ["KJFK"]
+DEFAULT_MODULES: list[str] = [
+    "metar", "taf", "pireps", "sigmets", "airmets",
+    "alerts", "airport_info", "forecast",
+]
+DEFAULT_MODEL: str = "gemini/gemini-2.0-flash"
+
+# Risk level emoji mapping
+RISK_EMOJI: dict[str, str] = {
+    "HIGH": "🔴",
+    "MODERATE": "🟡",
+    "LOW": "🟢",
+    "MINIMAL": "✅",
+}
+
+# Alert severity emoji mapping
+ALERT_SEVERITY_EMOJI: dict[str, str] = {
+    "EXTREME": "🚨",
+    "SEVERE": "⚠️",
+    "MODERATE": "⚡",
+}
+
+
+# =============================================================================
+# Helper Functions
+# =============================================================================
+
+def safe_float(value: Any, default: float = 0.0) -> float:
+    """Safely convert value to float."""
+    if value is None:
+        return default
+    try:
+        return float(value)
+    except (ValueError, TypeError):
+        return default
+
+
+def get_visibility_description(visibility: float) -> str:
+    """Get human-readable visibility description."""
+    if visibility >= VISIBILITY_EXCELLENT:
+        return "excellent"
+    elif visibility >= VISIBILITY_GOOD:
+        return "good"
+    elif visibility >= VISIBILITY_MARGINAL:
+        return "marginal"
+    return "poor"
+
+
+def format_cloud_layer(cloud: dict[str, Any]) -> str | None:
+    """Format a single cloud layer for display."""
+    if not isinstance(cloud, dict):
+        return None
+
+    cover = cloud.get("cover", "")
+    base = cloud.get("base", "")
+
+    try:
+        cloud_cover = CloudCover(cover)
+        return f"{cloud_cover.description} at {base} ft"
+    except ValueError:
+        # Unknown cover type, use raw value
+        if cover and base:
+            return f"{cover} at {base} ft"
+    return None
+
+
+# =============================================================================
+# METAR Decoder
+# =============================================================================
+
+def decode_metar(metar: dict[str, Any]) -> str:
+    """
+    Decode METAR to plain English summary.
+
+    Args:
+        metar: METAR observation dictionary
+
+    Returns:
+        Human-readable multi-line string describing weather conditions
+    """
+    parts: list[str] = []
+
+    # Station identification
     station = metar.get("station_id", "Unknown")
     name = metar.get("name", "")
     parts.append(f"**{station}** ({name})" if name else f"**{station}**")
 
     # Flight category
-    cat = metar.get("flight_category", "")
-    cat_desc = {
-        "VFR": "VFR (Visual Flight Rules) - Good visibility",
-        "MVFR": "MVFR (Marginal VFR) - Reduced visibility/ceiling",
-        "IFR": "IFR (Instrument Flight Rules) - Low visibility/ceiling",
-        "LIFR": "LIFR (Low IFR) - Very low visibility/ceiling"
-    }
-    parts.append(f"Conditions: {cat_desc.get(cat, cat)}")
+    _add_flight_category(metar, parts)
 
-    # Temperature
-    temp = metar.get("temp_c")
-    dewpoint = metar.get("dewpoint_c")
-    if temp is not None:
-        temp_f = round(temp * 9/5 + 32)
-        parts.append(f"Temperature: {temp}°C ({temp_f}°F)")
-        if dewpoint is not None:
-            spread = temp - dewpoint
-            if spread <= 3:
-                parts.append(f"  ⚠️ Temp/dewpoint spread only {spread}°C - fog/mist possible")
+    # Temperature and dewpoint
+    _add_temperature_info(metar, parts)
 
-    # Wind
-    wind_dir = metar.get("wind_dir")
-    wind_spd = metar.get("wind_speed_kt", 0)
-    wind_gust = metar.get("wind_gust_kt")
-    if wind_spd:
-        wind_str = f"Wind: {wind_dir}° at {wind_spd} knots"
-        if wind_gust:
-            wind_str += f", gusting {wind_gust} knots"
-            try:
-                if float(wind_gust) >= 25:
-                    wind_str += " ⚠️ Strong gusts"
-            except (ValueError, TypeError):
-                pass
-        parts.append(wind_str)
+    # Wind conditions
+    _add_wind_info(metar, parts)
 
     # Visibility
-    vis = metar.get("visibility_miles")
-    if vis is not None:
-        try:
-            vis_num = float(vis)
-        except (ValueError, TypeError):
-            vis_num = 0
-        if vis_num >= 10:
-            parts.append(f"Visibility: {vis}+ statute miles (excellent)")
-        elif vis_num >= 5:
-            parts.append(f"Visibility: {vis} statute miles (good)")
-        elif vis_num >= 3:
-            parts.append(f"Visibility: {vis} statute miles (marginal) ⚠️")
-        else:
-            parts.append(f"Visibility: {vis} statute miles (poor) ⚠️")
+    _add_visibility_info(metar, parts)
 
-    # Clouds
-    clouds = metar.get("clouds", [])
-    if clouds:
-        cloud_strs = []
-        for c in clouds:
-            if isinstance(c, dict):
-                cover = c.get("cover", "")
-                base = c.get("base", "")
-                cover_desc = {
-                    "FEW": "Few",
-                    "SCT": "Scattered",
-                    "BKN": "Broken",
-                    "OVC": "Overcast",
-                    "VV": "Vertical Visibility"
-                }
-                cloud_strs.append(f"{cover_desc.get(cover, cover)} at {base} ft")
-        if cloud_strs:
-            parts.append(f"Clouds: {', '.join(cloud_strs)}")
+    # Cloud layers
+    _add_cloud_info(metar, parts)
 
     # Weather phenomena
-    wx = metar.get("weather", "")
-    if wx:
-        parts.append(f"Weather: {wx}")
+    weather = metar.get("weather", "")
+    if weather:
+        parts.append(f"Weather: {weather}")
 
-    # Altimeter
-    alt = metar.get("altimeter_inhg")
-    if alt:
-        parts.append(f"Altimeter: {alt} inHg")
+    # Altimeter setting
+    altimeter = metar.get("altimeter_inhg")
+    if altimeter:
+        parts.append(f"Altimeter: {altimeter} inHg")
 
     return "\n".join(parts)
 
 
-def decode_taf(taf: dict) -> str:
-    """Decode TAF to plain English summary."""
-    parts = []
+def _add_flight_category(metar: dict[str, Any], parts: list[str]) -> None:
+    """Add flight category description to parts."""
+    cat_str = metar.get("flight_category", "")
+    try:
+        cat = FlightCategory(cat_str)
+        parts.append(f"Conditions: {cat.value} ({cat.description})")
+    except ValueError:
+        if cat_str:
+            parts.append(f"Conditions: {cat_str}")
+
+
+def _add_temperature_info(metar: dict[str, Any], parts: list[str]) -> None:
+    """Add temperature and dewpoint information to parts."""
+    temp = metar.get("temp_c")
+    dewpoint = metar.get("dewpoint_c")
+
+    if temp is not None:
+        temp_f = round(temp * 9 / 5 + 32)
+        parts.append(f"Temperature: {temp}°C ({temp_f}°F)")
+
+        if dewpoint is not None:
+            spread = temp - dewpoint
+            if spread <= FOG_MIST_SPREAD_THRESHOLD:
+                parts.append(f"  ⚠️ Temp/dewpoint spread only {spread}°C - fog/mist possible")
+
+
+def _add_wind_info(metar: dict[str, Any], parts: list[str]) -> None:
+    """Add wind information to parts."""
+    wind_dir = metar.get("wind_dir")
+    wind_spd = metar.get("wind_speed_kt", 0)
+    wind_gust = metar.get("wind_gust_kt")
+
+    if wind_spd:
+        wind_str = f"Wind: {wind_dir}° at {wind_spd} knots"
+        if wind_gust:
+            wind_str += f", gusting {wind_gust} knots"
+            if safe_float(wind_gust) >= STRONG_GUST_THRESHOLD:
+                wind_str += " ⚠️ Strong gusts"
+        parts.append(wind_str)
+
+
+def _add_visibility_info(metar: dict[str, Any], parts: list[str]) -> None:
+    """Add visibility information to parts."""
+    vis = metar.get("visibility_miles")
+    if vis is None:
+        return
+
+    vis_num = safe_float(vis)
+    description = get_visibility_description(vis_num)
+
+    warning = " ⚠️" if description in ("marginal", "poor") else ""
+    suffix = "+" if vis_num >= VISIBILITY_EXCELLENT else ""
+
+    parts.append(f"Visibility: {vis}{suffix} statute miles ({description}){warning}")
+
+
+def _add_cloud_info(metar: dict[str, Any], parts: list[str]) -> None:
+    """Add cloud layer information to parts."""
+    clouds = metar.get("clouds", [])
+    if not clouds:
+        return
+
+    cloud_strs = []
+    for cloud in clouds:
+        formatted = format_cloud_layer(cloud)
+        if formatted:
+            cloud_strs.append(formatted)
+
+    if cloud_strs:
+        parts.append(f"Clouds: {', '.join(cloud_strs)}")
+
+
+# =============================================================================
+# TAF Decoder
+# =============================================================================
+
+def decode_taf(taf: dict[str, Any]) -> str:
+    """
+    Decode TAF to plain English summary.
+
+    Args:
+        taf: TAF forecast dictionary
+
+    Returns:
+        Human-readable multi-line string describing the forecast
+    """
+    parts: list[str] = []
 
     station = taf.get("station_id", "")
     valid_from = taf.get("valid_from", "")
@@ -134,167 +289,318 @@ def decode_taf(taf: dict) -> str:
     parts.append(f"Valid: {valid_from} to {valid_to}")
 
     periods = taf.get("forecast_periods", [])
-    for i, period in enumerate(periods[:8]):  # Limit to 8 periods
-        if isinstance(period, dict):
-            time_from = period.get("timeFrom", "")
-            time_to = period.get("timeTo", "")
-            change = period.get("change", "FM")  # FM, TEMPO, BECMG, PROB
-
-            period_str = f"\n{change} {time_from}-{time_to}:"
-
-            wind = period.get("wspd")
-            wind_dir = period.get("wdir")
-            if wind:
-                period_str += f" Wind {wind_dir}@{wind}kt"
-
-            vis = period.get("visib")
-            if vis:
-                period_str += f", Vis {vis}sm"
-
-            clouds = period.get("clouds", [])
-            if clouds:
-                cloud_info = ", ".join([f"{c.get('cover')}{c.get('base')}" for c in clouds if isinstance(c, dict)])
-                if cloud_info:
-                    period_str += f", {cloud_info}"
-
+    for period in periods[:MAX_TAF_PERIODS]:
+        period_str = _format_taf_period(period)
+        if period_str:
             parts.append(period_str)
 
     return "\n".join(parts)
 
 
-def generate_briefing(data: dict) -> str:
-    """Generate a comprehensive flight briefing from collected data."""
-    briefing_parts = []
+def _format_taf_period(period: dict[str, Any]) -> str | None:
+    """Format a single TAF forecast period."""
+    if not isinstance(period, dict):
+        return None
+
+    time_from = period.get("timeFrom", "")
+    time_to = period.get("timeTo", "")
+    change = period.get("change", "FM")  # FM, TEMPO, BECMG, PROB
+
+    period_parts = [f"\n{change} {time_from}-{time_to}:"]
+
+    # Wind
+    wind = period.get("wspd")
+    wind_dir = period.get("wdir")
+    if wind:
+        period_parts.append(f" Wind {wind_dir}@{wind}kt")
+
+    # Visibility
+    vis = period.get("visib")
+    if vis:
+        period_parts.append(f", Vis {vis}sm")
+
+    # Clouds
+    clouds = period.get("clouds", [])
+    if clouds:
+        cloud_strs = []
+        for c in clouds:
+            if isinstance(c, dict):
+                cover = c.get("cover", "")
+                base = c.get("base", "")
+                if cover and base:
+                    cloud_strs.append(f"{cover}{base}")
+        if cloud_strs:
+            period_parts.append(f", {', '.join(cloud_strs)}")
+
+    return "".join(period_parts)
+
+
+# =============================================================================
+# Briefing Generator
+# =============================================================================
+
+def generate_briefing(data: dict[str, Any]) -> str:
+    """
+    Generate a comprehensive flight briefing from collected data.
+
+    Args:
+        data: Aviation data dictionary with all weather and flight information
+
+    Returns:
+        Formatted markdown briefing text
+    """
+    briefing_parts: list[str] = []
 
     # Header
-    airports = ", ".join(data.get("airports", []))
-    timestamp = data.get("timestamp", "")
-    briefing_parts.append(f"# AVIATION WEATHER BRIEFING")
-    briefing_parts.append(f"Airports: {airports}")
-    briefing_parts.append(f"Generated: {timestamp}")
-    briefing_parts.append("")
+    _add_briefing_header(data, briefing_parts)
 
     # Risk Assessment
+    _add_risk_assessment(data, briefing_parts)
+
+    # Current Conditions (METARs)
+    _add_metar_section(data, briefing_parts)
+
+    # Terminal Forecasts (TAFs)
+    _add_taf_section(data, briefing_parts)
+
+    # Hazardous Weather
+    _add_hazards_section(data, briefing_parts)
+
+    # Pilot Reports
+    _add_pireps_section(data, briefing_parts)
+
+    # Weather Alerts
+    _add_alerts_section(data, briefing_parts)
+
+    # Extended Forecast
+    _add_forecast_section(data, briefing_parts)
+
+    # Traffic Summary
+    _add_traffic_section(data, briefing_parts)
+
+    # Data Sources footer
+    _add_sources_footer(data, briefing_parts)
+
+    return "\n".join(briefing_parts)
+
+
+def _add_briefing_header(data: dict[str, Any], parts: list[str]) -> None:
+    """Add briefing header section."""
+    airports = ", ".join(data.get("airports", []))
+    timestamp = data.get("timestamp", "")
+
+    parts.append("# AVIATION WEATHER BRIEFING")
+    parts.append(f"Airports: {airports}")
+    parts.append(f"Generated: {timestamp}")
+    parts.append("")
+
+
+def _add_risk_assessment(data: dict[str, Any], parts: list[str]) -> None:
+    """Add risk assessment section."""
     risk = data.get("risk_assessment", {})
     score = risk.get("score", 0)
     level = risk.get("level", "UNKNOWN")
     recommendation = risk.get("recommendation", "")
 
-    risk_emoji = {"HIGH": "🔴", "MODERATE": "🟡", "LOW": "🟢", "MINIMAL": "✅"}.get(level, "⚪")
+    risk_emoji = RISK_EMOJI.get(level, "⚪")
 
-    briefing_parts.append(f"## FLIGHT RISK ASSESSMENT")
-    briefing_parts.append(f"{risk_emoji} **{level}** (Score: {score}/100)")
-    briefing_parts.append(f"{recommendation}")
+    parts.append("## FLIGHT RISK ASSESSMENT")
+    parts.append(f"{risk_emoji} **{level}** (Score: {score}/100)")
+    parts.append(f"{recommendation}")
 
     factors = risk.get("factors", [])
     if factors:
-        briefing_parts.append("\nRisk Factors:")
+        parts.append("\nRisk Factors:")
         for factor in factors:
-            briefing_parts.append(f"  - {factor}")
-    briefing_parts.append("")
+            parts.append(f"  - {factor}")
+    parts.append("")
 
-    # Current Conditions (METARs)
+
+def _add_metar_section(data: dict[str, Any], parts: list[str]) -> None:
+    """Add current conditions (METAR) section."""
     metars = data.get("metars", [])
-    if metars:
-        briefing_parts.append("## CURRENT CONDITIONS (METAR)")
-        for metar in metars:
-            briefing_parts.append(decode_metar(metar))
-            briefing_parts.append(f"Raw: `{metar.get('raw_text', '')}`")
-            briefing_parts.append("")
+    if not metars:
+        return
 
-    # Forecasts (TAFs)
+    parts.append("## CURRENT CONDITIONS (METAR)")
+    for metar in metars:
+        parts.append(decode_metar(metar))
+        parts.append(f"Raw: `{metar.get('raw_text', '')}`")
+        parts.append("")
+
+
+def _add_taf_section(data: dict[str, Any], parts: list[str]) -> None:
+    """Add terminal forecast (TAF) section."""
     tafs = data.get("tafs", [])
-    if tafs:
-        briefing_parts.append("## TERMINAL FORECASTS (TAF)")
-        for taf in tafs:
-            briefing_parts.append(decode_taf(taf))
-            briefing_parts.append(f"Raw: `{taf.get('raw_text', '')}`")
-            briefing_parts.append("")
+    if not tafs:
+        return
 
-    # Hazards
+    parts.append("## TERMINAL FORECASTS (TAF)")
+    for taf in tafs:
+        parts.append(decode_taf(taf))
+        parts.append(f"Raw: `{taf.get('raw_text', '')}`")
+        parts.append("")
+
+
+def _add_hazards_section(data: dict[str, Any], parts: list[str]) -> None:
+    """Add hazardous weather section (SIGMETs and AIRMETs)."""
     sigmets = data.get("sigmets", [])
     airmets = data.get("airmets", [])
-    if sigmets or airmets:
-        briefing_parts.append("## HAZARDOUS WEATHER")
 
-        if sigmets:
-            briefing_parts.append("\n### SIGMETs (Significant Weather)")
-            for sig in sigmets:
-                briefing_parts.append(f"⚠️ **{sig.get('hazard', 'Unknown')}**")
-                briefing_parts.append(f"   Valid: {sig.get('valid_from', '')} to {sig.get('valid_to', '')}")
-                fl = sig.get('flight_levels', {})
-                if fl.get('base') or fl.get('top'):
-                    briefing_parts.append(f"   Altitudes: FL{fl.get('base', '???')} to FL{fl.get('top', '???')}")
-                if sig.get('raw_text'):
-                    briefing_parts.append(f"   Raw: `{sig.get('raw_text', '')[:200]}`")
-                briefing_parts.append("")
+    if not sigmets and not airmets:
+        return
 
-        if airmets:
-            briefing_parts.append("\n### AIRMETs")
-            for air in airmets:
-                briefing_parts.append(f"⚡ {air.get('hazard', 'Unknown')} - {air.get('severity', '')}")
-    briefing_parts.append("")
+    parts.append("## HAZARDOUS WEATHER")
 
-    # PIREPs
+    if sigmets:
+        parts.append("\n### SIGMETs (Significant Weather)")
+        for sig in sigmets:
+            parts.append(f"⚠️ **{sig.get('hazard', 'Unknown')}**")
+            parts.append(f"   Valid: {sig.get('valid_from', '')} to {sig.get('valid_to', '')}")
+
+            fl = sig.get("flight_levels", {})
+            if fl.get("base") or fl.get("top"):
+                parts.append(f"   Altitudes: FL{fl.get('base', '???')} to FL{fl.get('top', '???')}")
+
+            raw_text = sig.get("raw_text", "")
+            if raw_text:
+                parts.append(f"   Raw: `{raw_text[:MAX_SIGMET_RAW_LENGTH]}`")
+            parts.append("")
+
+    if airmets:
+        parts.append("\n### AIRMETs")
+        for air in airmets:
+            parts.append(f"⚡ {air.get('hazard', 'Unknown')} - {air.get('severity', '')}")
+
+    parts.append("")
+
+
+def _add_pireps_section(data: dict[str, Any], parts: list[str]) -> None:
+    """Add pilot reports (PIREPs) section."""
     pireps = data.get("pireps", [])
-    if pireps:
-        briefing_parts.append("## PILOT REPORTS (PIREPs)")
-        for pirep in pireps[:10]:
-            alt = pirep.get("altitude_ft", "???")
-            turb = pirep.get("turbulence", "")
-            ice = pirep.get("icing", "")
-            briefing_parts.append(f"• FL{alt}: {pirep.get('aircraft_type', 'Unknown aircraft')}")
-            if turb:
-                briefing_parts.append(f"  Turbulence: {turb}")
-            if ice:
-                briefing_parts.append(f"  Icing: {ice} ({pirep.get('icing_type', '')})")
-            briefing_parts.append(f"  Time: {pirep.get('observation_time', '')}")
-        briefing_parts.append("")
+    if not pireps:
+        return
 
-    # NWS Alerts
+    parts.append("## PILOT REPORTS (PIREPs)")
+    for pirep in pireps[:MAX_PIREPS_DISPLAY]:
+        alt = pirep.get("altitude_ft", "???")
+        turb = pirep.get("turbulence", "")
+        ice = pirep.get("icing", "")
+        aircraft = pirep.get("aircraft_type", "Unknown aircraft")
+
+        parts.append(f"• FL{alt}: {aircraft}")
+        if turb:
+            parts.append(f"  Turbulence: {turb}")
+        if ice:
+            icing_type = pirep.get("icing_type", "")
+            parts.append(f"  Icing: {ice} ({icing_type})")
+        parts.append(f"  Time: {pirep.get('observation_time', '')}")
+    parts.append("")
+
+
+def _add_alerts_section(data: dict[str, Any], parts: list[str]) -> None:
+    """Add weather alerts section."""
     alerts = data.get("alerts", [])
-    if alerts:
-        briefing_parts.append("## WEATHER ALERTS")
-        for alert in alerts[:5]:
-            severity = alert.get("severity", "").upper()
-            sev_emoji = {"EXTREME": "🚨", "SEVERE": "⚠️", "MODERATE": "⚡"}.get(severity, "ℹ️")
-            briefing_parts.append(f"{sev_emoji} **{alert.get('event', '')}**")
-            briefing_parts.append(f"   {alert.get('headline', '')}")
-            briefing_parts.append(f"   Expires: {alert.get('expires', '')}")
-        briefing_parts.append("")
+    if not alerts:
+        return
 
-    # Extended Forecast
+    parts.append("## WEATHER ALERTS")
+    for alert in alerts[:MAX_ALERTS_DISPLAY]:
+        severity = alert.get("severity", "").upper()
+        sev_emoji = ALERT_SEVERITY_EMOJI.get(severity, "ℹ️")
+
+        parts.append(f"{sev_emoji} **{alert.get('event', '')}**")
+        parts.append(f"   {alert.get('headline', '')}")
+        parts.append(f"   Expires: {alert.get('expires', '')}")
+    parts.append("")
+
+
+def _add_forecast_section(data: dict[str, Any], parts: list[str]) -> None:
+    """Add extended forecast section."""
     forecasts = data.get("forecasts", [])
-    if forecasts:
-        briefing_parts.append("## EXTENDED FORECAST")
-        for fc in forecasts:
-            briefing_parts.append(f"\n### {fc.get('airport', 'Area')} 7-Day Outlook")
-            periods = fc.get("periods", [])
-            for period in periods[:6]:
-                briefing_parts.append(f"**{period.get('name', '')}**: {period.get('short_forecast', '')}")
-                briefing_parts.append(f"   Temp: {period.get('temperature', '')}°{period.get('temperature_unit', 'F')}, Wind: {period.get('wind_speed', '')} {period.get('wind_direction', '')}")
-        briefing_parts.append("")
+    if not forecasts:
+        return
 
-    # Traffic Summary
+    parts.append("## EXTENDED FORECAST")
+    for fc in forecasts:
+        parts.append(f"\n### {fc.get('airport', 'Area')} 7-Day Outlook")
+
+        periods = fc.get("periods", [])
+        for period in periods[:MAX_FORECAST_DAYS]:
+            name = period.get("name", "")
+            short_forecast = period.get("short_forecast", "")
+            temp = period.get("temperature", "")
+            temp_unit = period.get("temperature_unit", "F")
+            wind_speed = period.get("wind_speed", "")
+            wind_dir = period.get("wind_direction", "")
+
+            parts.append(f"**{name}**: {short_forecast}")
+            parts.append(f"   Temp: {temp}°{temp_unit}, Wind: {wind_speed} {wind_dir}")
+    parts.append("")
+
+
+def _add_traffic_section(data: dict[str, Any], parts: list[str]) -> None:
+    """Add traffic summary section."""
     flights = data.get("flights", [])
-    if flights:
-        arrivals = [f for f in flights if f.get("type") == "arrival"]
-        departures = [f for f in flights if f.get("type") == "departure"]
-        briefing_parts.append("## RECENT TRAFFIC")
-        briefing_parts.append(f"Arrivals: {len(arrivals)} | Departures: {len(departures)}")
-        briefing_parts.append("")
+    if not flights:
+        return
 
-    # Data Sources
+    arrivals = [f for f in flights if f.get("type") == "arrival"]
+    departures = [f for f in flights if f.get("type") == "departure"]
+
+    parts.append("## RECENT TRAFFIC")
+    parts.append(f"Arrivals: {len(arrivals)} | Departures: {len(departures)}")
+    parts.append("")
+
+
+def _add_sources_footer(data: dict[str, Any], parts: list[str]) -> None:
+    """Add data sources footer."""
     sources = data.get("sources_used", [])
     if sources:
-        briefing_parts.append("---")
-        briefing_parts.append(f"*Data sources: {', '.join(set(sources))}*")
+        parts.append("---")
+        unique_sources = sorted(set(sources))
+        parts.append(f"*Data sources: {', '.join(unique_sources)}*")
 
-    return "\n".join(briefing_parts)
+
+# =============================================================================
+# AI Analysis
+# =============================================================================
+
+@dataclass
+class AIAnalysisResult:
+    """Result from AI weather analysis."""
+    analysis: str
+    analyst: str
+    model: str
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert to dictionary."""
+        if self.error:
+            return {"error": self.error}
+        return {
+            "ai_analysis": self.analysis,
+            "analyst": self.analyst,
+            "model": self.model,
+        }
 
 
-async def analyze_with_ai(data: dict, query: str, model_name: str) -> dict:
-    """Use CrewAI to analyze aviation data."""
+async def analyze_with_ai(
+    data: dict[str, Any],
+    query: str,
+    model_name: str,
+) -> dict[str, Any]:
+    """
+    Use CrewAI to analyze aviation data.
+
+    Args:
+        data: Aviation data dictionary
+        query: User's specific question or request
+        model_name: LLM model identifier
+
+    Returns:
+        Dictionary with AI analysis or error
+    """
     try:
         from crewai import Agent, Task, Crew, LLM
 
@@ -310,34 +616,17 @@ async def analyze_with_ai(data: dict, query: str, model_name: str) -> dict:
             help pilots make safe go/no-go decisions. You understand the nuances of mountain
             obscuration, convective activity, icing conditions, and turbulence.""",
             llm=llm,
-            verbose=False
+            verbose=False,
         )
 
-        # Prepare data summary
-        metars_summary = "\n".join([
-            f"{m.get('station_id')}: {m.get('flight_category')} - {m.get('raw_text', '')}"
-            for m in data.get("metars", [])
-        ])
-
-        tafs_summary = "\n".join([
-            f"{t.get('station_id')}: {t.get('raw_text', '')}"
-            for t in data.get("tafs", [])
-        ])
-
-        sigmets_summary = "\n".join([
-            f"{s.get('hazard')}: {s.get('raw_text', '')[:150]}"
-            for s in data.get("sigmets", [])
-        ]) or "No active SIGMETs"
-
-        pireps_summary = "\n".join([
-            f"FL{p.get('altitude_ft', '???')}: Turb={p.get('turbulence', 'None')}, Ice={p.get('icing', 'None')}"
-            for p in data.get("pireps", [])[:10]
-        ]) or "No recent PIREPs"
-
+        # Prepare data summaries
+        metars_summary = _summarize_metars(data)
+        tafs_summary = _summarize_tafs(data)
+        sigmets_summary = _summarize_sigmets(data)
+        pireps_summary = _summarize_pireps(data)
         risk = data.get("risk_assessment", {})
 
-        analysis_task = Task(
-            description=f"""Analyze this aviation weather data and provide a comprehensive flight briefing.
+        task_description = f"""Analyze this aviation weather data and provide a comprehensive flight briefing.
 
 User Query: {query}
 Airports: {', '.join(data.get('airports', []))}
@@ -364,72 +653,163 @@ Provide:
 3. Recommended flight altitudes to avoid weather
 4. Go/No-Go recommendation with reasoning
 5. Alternative airports or routing suggestions if applicable
-6. Critical watch items during flight""",
+6. Critical watch items during flight"""
+
+        analysis_task = Task(
+            description=task_description,
             expected_output="Comprehensive aviation weather briefing with actionable recommendations",
-            agent=analyst
+            agent=analyst,
         )
 
         crew = Crew(
             agents=[analyst],
             tasks=[analysis_task],
-            verbose=False
+            verbose=False,
         )
 
         result = crew.kickoff()
-        return {
-            "ai_analysis": str(result),
-            "analyst": "Aviation Weather Analyst",
-            "model": model_name
-        }
 
+        return AIAnalysisResult(
+            analysis=str(result),
+            analyst="Aviation Weather Analyst",
+            model=model_name,
+        ).to_dict()
+
+    except ImportError as e:
+        logger.error(f"CrewAI import error: {e}")
+        return AIAnalysisResult(
+            analysis="",
+            analyst="",
+            model=model_name,
+            error=f"CrewAI not available: {e}",
+        ).to_dict()
     except Exception as e:
-        return {"error": str(e)}
+        logger.error(f"AI analysis error: {e}")
+        return AIAnalysisResult(
+            analysis="",
+            analyst="",
+            model=model_name,
+            error=str(e),
+        ).to_dict()
 
 
-async def main():
+def _summarize_metars(data: dict[str, Any]) -> str:
+    """Create summary of METAR data for AI analysis."""
+    metars = data.get("metars", [])
+    if not metars:
+        return "No METAR data available"
+
+    lines = []
+    for m in metars:
+        station = m.get("station_id", "")
+        category = m.get("flight_category", "")
+        raw = m.get("raw_text", "")
+        lines.append(f"{station}: {category} - {raw}")
+
+    return "\n".join(lines)
+
+
+def _summarize_tafs(data: dict[str, Any]) -> str:
+    """Create summary of TAF data for AI analysis."""
+    tafs = data.get("tafs", [])
+    if not tafs:
+        return "No TAF data available"
+
+    lines = []
+    for t in tafs:
+        station = t.get("station_id", "")
+        raw = t.get("raw_text", "")
+        lines.append(f"{station}: {raw}")
+
+    return "\n".join(lines)
+
+
+def _summarize_sigmets(data: dict[str, Any]) -> str:
+    """Create summary of SIGMET data for AI analysis."""
+    sigmets = data.get("sigmets", [])
+    if not sigmets:
+        return "No active SIGMETs"
+
+    lines = []
+    for s in sigmets:
+        hazard = s.get("hazard", "")
+        raw = s.get("raw_text", "")[:150]
+        lines.append(f"{hazard}: {raw}")
+
+    return "\n".join(lines)
+
+
+def _summarize_pireps(data: dict[str, Any]) -> str:
+    """Create summary of PIREP data for AI analysis."""
+    pireps = data.get("pireps", [])
+    if not pireps:
+        return "No recent PIREPs"
+
+    lines = []
+    for p in pireps[:MAX_PIREPS_DISPLAY]:
+        alt = p.get("altitude_ft", "???")
+        turb = p.get("turbulence", "None")
+        ice = p.get("icing", "None")
+        lines.append(f"FL{alt}: Turb={turb}, Ice={ice}")
+
+    return "\n".join(lines)
+
+
+# =============================================================================
+# Main Entry Point
+# =============================================================================
+
+def _parse_airports(airports_input: str | list[str]) -> list[str]:
+    """Parse and normalize airport input."""
+    if isinstance(airports_input, str):
+        return [a.strip().upper() for a in airports_input.split(",") if a.strip()]
+    return [a.strip().upper() for a in airports_input if a.strip()]
+
+
+def _configure_api_key(model_name: str, api_key: str) -> None:
+    """Set the appropriate API key environment variable based on model."""
+    if not api_key:
+        return
+
+    model_lower = model_name.lower()
+    if "gemini" in model_lower:
+        os.environ["GEMINI_API_KEY"] = api_key
+    elif "gpt" in model_lower:
+        os.environ["OPENAI_API_KEY"] = api_key
+    elif "claude" in model_lower:
+        os.environ["ANTHROPIC_API_KEY"] = api_key
+
+
+def _has_api_key() -> bool:
+    """Check if any AI API key is available."""
+    return any([
+        os.environ.get("OPENAI_API_KEY"),
+        os.environ.get("GEMINI_API_KEY"),
+        os.environ.get("ANTHROPIC_API_KEY"),
+    ])
+
+
+async def main() -> None:
     """Main entry point for Aviation Operations Intelligence Agent."""
     async with Actor:
         # Get input
         actor_input = await Actor.get_input() or {}
 
-        # Input parameters
-        airports = actor_input.get("airports", ["KJFK"])
-        if isinstance(airports, str):
-            airports = [a.strip().upper() for a in airports.split(",")]
-        else:
-            airports = [a.strip().upper() for a in airports]
-
-        modules = actor_input.get("modules", [
-            "metar", "taf", "pireps", "sigmets", "airmets",
-            "alerts", "airport_info", "forecast"
-        ])
-
+        # Parse input parameters
+        airports = _parse_airports(actor_input.get("airports", DEFAULT_AIRPORTS))
+        modules = actor_input.get("modules", DEFAULT_MODULES)
         include_traffic = actor_input.get("include_traffic", False)
         include_ai_analysis = actor_input.get("include_ai_analysis", True)
-        model_name = actor_input.get("model_name", "gemini/gemini-2.0-flash")
+        model_name = actor_input.get("model_name", DEFAULT_MODEL)
         api_key = actor_input.get("api_key", "")
-
-        # Route bounding box (optional)
         route_bbox = actor_input.get("route_bbox")  # [min_lat, max_lat, min_lon, max_lon]
 
         Actor.log.info(f"Fetching aviation data for: {airports}")
         Actor.log.info(f"Modules: {modules}")
 
-        # Set API key based on model selection
-        if api_key:
-            if "gemini" in model_name.lower():
-                os.environ["GEMINI_API_KEY"] = api_key
-            elif "gpt" in model_name.lower():
-                os.environ["OPENAI_API_KEY"] = api_key
-            elif "claude" in model_name.lower():
-                os.environ["ANTHROPIC_API_KEY"] = api_key
-
-        # Check for API keys
-        has_api_key = any([
-            os.environ.get("OPENAI_API_KEY"),
-            os.environ.get("GEMINI_API_KEY"),
-            os.environ.get("ANTHROPIC_API_KEY")
-        ])
+        # Configure API key
+        _configure_api_key(model_name, api_key)
+        has_api_key = _has_api_key()
 
         # Fetch all aviation data
         data = await fetch_aviation_data(
@@ -437,7 +817,7 @@ async def main():
             modules=modules,
             route_bbox=tuple(route_bbox) if route_bbox else None,
             include_live_traffic=include_traffic,
-            max_results=50
+            max_results=50,
         )
 
         Actor.log.info(f"Data collected from {len(data.get('sources_used', []))} sources")
@@ -448,7 +828,7 @@ async def main():
         briefing = generate_briefing(data)
 
         # AI Analysis
-        ai_analysis = {}
+        ai_analysis: dict[str, Any] = {}
         if include_ai_analysis and has_api_key:
             try:
                 query = actor_input.get("query", f"Flight briefing for {', '.join(airports)}")
@@ -460,7 +840,7 @@ async def main():
             Actor.log.info("No API key provided. Returning data without AI analysis.")
 
         # Prepare output
-        output = {
+        output: dict[str, Any] = {
             "airports": airports,
             "timestamp": data.get("timestamp"),
             "risk_assessment": data.get("risk_assessment", {}),
@@ -478,7 +858,7 @@ async def main():
             "radar": data.get("radar", {}),
             "ai_analysis": ai_analysis.get("ai_analysis", "") if ai_analysis else "",
             "sources_used": data.get("sources_used", []),
-            "ai_enabled": bool(ai_analysis and "ai_analysis" in ai_analysis)
+            "ai_enabled": bool(ai_analysis and "ai_analysis" in ai_analysis),
         }
 
         # Push to dataset
@@ -487,10 +867,11 @@ async def main():
         # Charge for usage (pay-per-event)
         try:
             await Actor.charge(
-                event_name='aviation-briefing',
-                count=len(airports)
+                event_name="aviation-briefing",
+                count=len(airports),
             )
         except Exception:
+            # Charging may not be available in all environments
             pass
 
         Actor.log.info(f"Aviation briefing complete for {len(airports)} airports")
